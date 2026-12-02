@@ -14,6 +14,10 @@ simulation puts each body's share of them into the body's body.json. Every actio
 (`move_ee` solves inverse kinematics once, at its start), RoboDojo moves both arms in one `take_action`, and
 an arm without an action keeps its last command.
 
+Home is where RoboDojo starts an arm: `reset()` aims its joints at the robot config's default joint positions (all
+0 for the X5), and the task's back-to-origin checks measure from the end effector's pose once it has settled
+there. `go_home` reads those defaults from the running environment; the driver keeps no copy.
+
 An action lasts as many ticks as its largest change needs. What it moves (the joints, the gripper when it gives
 one) goes in a straight line from its last command to its target, and no joint's command moves more than
 `max_joint_delta_per_tick` in one tick, nor the gripper's more than `max_gripper_delta_per_tick`:
@@ -106,6 +110,11 @@ ACTIONS = {
     "set_gripper": ActionSpec(
         "gripper: 0..1, 1 is fully open. From the last command to the opening given; it ends once the gripper's "
         "command has got there, whether or not the fingers did."
+    ),
+    "go_home": ActionSpec(
+        "No parameters. The 6 joints back to where the episode started them, as move_joints; the gripper keeps its "
+        "last command. Tasks that ask for the arms back at the start count it once the end effector is within 15 cm "
+        "on each axis and 20° of where it started. Move clear of the objects first: the way home avoids nothing."
     ),
     "stay": ActionSpec("No parameters. Keeps the arm where it was last commanded, for one tick."),
 }
@@ -418,6 +427,10 @@ class RoboDojoDriver(RobotDriver):
             joints = _vector(parameters.get("joints"), 6, "joints")
         elif kind == "move_ee":
             joints = self._inverse_kinematics(arm, _vector(parameters.get("pose"), 7, "pose"))
+        elif kind == "go_home":
+            manager, robot = self._env().robot_manager, self._robot(arm)
+            key = manager.robot_key[manager.robot_list.index(robot)]
+            joints = [float(x) for x in key.data.default_joint_pos[0, robot.arm_joint_indices]]
         if "gripper" in parameters or kind == "set_gripper":
             gripper = _fraction(parameters.get("gripper"), "gripper")
         ticks = max(

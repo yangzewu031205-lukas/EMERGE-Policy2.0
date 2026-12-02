@@ -1,5 +1,7 @@
 # 机器人底层接口（设计草案）
 
+2026-12-02：RoboDojo 新增动作 `go_home`，不带参数：6 个关节回到回合开局时的位置，夹爪保持上一次指令，拍数照常按幅度算（6.2）。原位取自运行中环境的 `default_joint_pos`（RoboDojo 机器人配置的初始关节，X5 全是 0），驱动里不另存一份。`manifest.json` 两个本体的 `allowed_actions` 加上它，`RoboDojoClient` 加 `go_home(arm)`。文件格式、`RobotClient`、驱动接口不变。
+
 2026-11-25：只改 2.1 的目录树，机器人文件不变：工作区多了全局 memory `memory/MEMORY.md`，对话文件夹里的 `memory/` 换成 `global_memory/`（全局 memory 的图的副本）和 `task_memory/`（主 Agent 的单任务 memory）。
 
 2026-11-24 补充：去掉 `robot/base/config.py` 和 `Config`。config.json 只由 `python -m robot` 读：构造驱动、记录启动之前先校验全部键（报错带上文件路径），`log_level`、`driver` 只在启动时用，其余四项作为关键字参数交给 `run_simulation(driver, session_dir, *, poll_interval=0.01, jpeg_quality=95, save_scene=True, record=False)`，取代原来的 `config` 参数；直接调用时只传要改的几项（2.10、4.8）。去掉 `capture.JPEG_QUALITY`，`cut` 的 `jpeg_quality` 改为必填，四项的默认值只写在 `run_simulation` 的签名里。config.json 的格式不变。同日早些时候：驱动注册表 `frontend/registry.py` 只登记驱动：两层的 `ENVIRONMENTS` 改为私有的 `_DRIVERS`，直接是「环境名 → `模块:类`」，比如 `"robodojo": "robot.robodojo.driver:RoboDojoDriver"`；对外只剩 `environment_names()` 和 `load_driver_class(name)`，用法不变，驱动照旧用到时才导入。去掉没有调用方的 `load_client_class()`，`robot`、`robot.base`、`robot.base.frontend` 不再导出它；环境的客户端（比如 `RoboDojoClient`）由用它的代码直接导入（第 7 节）。同日早些时候：`SimulationProcess` 改为 `SimulationProcess(session_dir, launch)`：前端把手上已有的 `Launch` 交给它，它不再读 `launch.json`，子进程 `python -m robot --session` 照旧自己读。子进程对象收为私有，前端只用 `status`、`tick` 和 `stop()`；`status` 交出 `SimulationStatus`，一次查询同时有阶段 `phase`（`starting` / `running` / `exited`）和退出码 `exit_code`（退出后才有），只看 status.json 的修改时间、不打开它；拍号仍由 `tick` 按需读；`stop()` 遇到已经退出的进程直接交出退出码。`robot` 新导出 `SimulationStatus`、`SimulationPhase`。TUI 的启动改为收到配置先 `record_launch` 再直接用这份配置，没收到才 `read_launch` 读一次（4.9）。同日早些时候：读取启动记录的接口改为 `read_launch()`（2.7）。CLI 入口的配置读取和日志设置内联到 `main()`，新建与恢复各自取得 `Launch` 后共用一次驱动加载。新建时先读配置、构造驱动，成功后才写 `launch.json` 并删旧场景；构造失败保留原记录和场景。构造时的 `TypeError` 直接保留 traceback（4.8）。
@@ -202,7 +204,7 @@ workspace/
   "actions": {
     "move_joints": "joints: 6 angles, rad; gripper: 0..1, optional, left out it keeps its last command. A straight line in joint space from the last command; ...",
     "move_ee": "pose: [x, y, z, qw, qx, qy, qz] of the end effector in this body's frame, metres; ...",
-    "set_gripper": "...", "stay": "..."
+    "set_gripper": "...", "go_home": "...", "stay": "..."
   }
 }
 ```
@@ -224,8 +226,8 @@ workspace/
 ```json
 {
   "bodies": {
-    "left":  {"arms": ["left_arm"],  "cameras": ["cam_head", "cam_left_wrist"], "extra": ["instruction"], "base_pose": [-0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071], "allowed_actions": ["move_joints", "move_ee", "set_gripper", "stay"]},
-    "right": {"arms": ["right_arm"], "cameras": ["cam_head", "cam_right_wrist"], "extra": ["instruction"], "base_pose": [0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071], "allowed_actions": ["move_joints", "move_ee", "set_gripper", "stay"]}
+    "left":  {"arms": ["left_arm"],  "cameras": ["cam_head", "cam_left_wrist"], "extra": ["instruction"], "base_pose": [-0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071], "allowed_actions": ["move_joints", "move_ee", "set_gripper", "go_home", "stay"]},
+    "right": {"arms": ["right_arm"], "cameras": ["cam_head", "cam_right_wrist"], "extra": ["instruction"], "base_pose": [0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071], "allowed_actions": ["move_joints", "move_ee", "set_gripper", "go_home", "stay"]}
   }
 }
 ```
@@ -781,7 +783,8 @@ python -m robot --session <对话文件夹> --driver robodojo --config robodojo.
 - **建环境**：照 RoboDojo `src/eval_client/main.py` 的做法拼配置、调 `create_eval_env`，只服务一个环境（`num_envs=1`）。策略服务器的客户端换成一个什么都不发的替身（RoboDojo 重置时会调它）。
 - **摆好布局、登记成功条件**：`start()` 最后按配置的 `layout_id` 调 `env.reset(seed=[layout_id])` 摆出布局（任务没有这个布局就报 `RobotError`），再照 `run_eval()` 开头调 `run_reward()`、`get_score()`（任务的这两个方法登记成功条件和评分规则，只在这里调一次）。不登记的话 RoboDojo 把"没有检查项"算成功，第一拍就结束回合。
 - **一拍**：两条臂的目标拼成 `left/right_arm_joint_state`、`left/right_ee_joint_state` 四个键，调一次 `env.take_action`，是仿真里的 0.04 秒（驱动的 `TICK`，`tick_seconds()` 返回的就是它）。没有动作的臂沿用上一次的指令（还没下过指令时用当前实测值）。
-- **臂、相机和动作是什么**：只写在驱动的 `ARMS`、`CAMERAS`、`ACTIONS` 里，底层原样写进每个本体的 body.json（2.8），这里不再抄。`cameras()` 按环境实际有的相机从 `CAMERAS` 取说明，缺说明的相机在启动时直接报错。动作有 `move_joints`、`move_ee`、`set_gripper`、`stay` 四种，都在关节空间里匀速插值（`move_ee` 开始时解一次逆运动学），`RoboDojoClient` 各有一个同名方法，都只收目标、返回动作 id。
+- **臂、相机和动作是什么**：只写在驱动的 `ARMS`、`CAMERAS`、`ACTIONS` 里，底层原样写进每个本体的 body.json（2.8），这里不再抄。`cameras()` 按环境实际有的相机从 `CAMERAS` 取说明，缺说明的相机在启动时直接报错。动作有 `move_joints`、`move_ee`、`set_gripper`、`go_home`、`stay` 五种，都在关节空间里匀速插值（`move_ee` 开始时解一次逆运动学），`RoboDojoClient` 各有一个同名方法，都只收目标、返回动作 id。
+- **原位**（`go_home`）：RoboDojo 的 `reset()` 把每条臂的关节目标设成 `key.data.default_joint_pos`（取自它的机器人配置，X5 的 6 个关节全是 0），沉降 200 个仿真步后，把这时实测的末端位姿记作回原位判定的原点（`func_parser.init_state`）。`go_home` 的关节目标就读运行中环境的这份 `default_joint_pos`，所以回到的正是判定用的开局姿态；读档（`load_scene`）也不改变它，因为存档只能是同一个布局的。判定（`all_robot_back_to_origin`、`is_robot_back_to_origin`，54 个任务里 47 个用到）要求末端每个方向差不超过 15 cm、姿态差不超过 20°。回去的路是关节空间的直线，什么都不避，所以要先离开物体。
 - **一个动作走几拍**：驱动在动作开始的那一拍算，节点不填。动作控制的部分（关节；给了 `gripper` 或是 `set_gripper` 时的夹爪）从上一次的指令出发（还没下过指令时就是实测值），直线插值到目标；没控制的部分停在上一次的指令上。拍数 N 取
 
   ```
