@@ -25,8 +25,8 @@ class HistoryListener(Protocol):
 
     def messages_appended(self, turn: int, messages: Sequence[Message]) -> None: ...
 
-    def turns_dropped(self, start: int, stop: int) -> None:
-        """Turns `start` up to (not including) `stop` were dropped from the end."""
+    def turn_dropped(self, turn: int) -> None:
+        """The last turn, number `turn`, was dropped."""
 
     def compacted(self, summary: Message, kept: Sequence[tuple[int, Message]]) -> None:
         """Compaction replaced the history: `summary` is turn 0, `kept` the messages of the turns after it."""
@@ -83,12 +83,16 @@ class History:
                 return any(call.id not in answered for call in messages[index].tool_calls)
         return False
 
-    def truncate_to_turn_count(self, count: int) -> None:
-        """Drop turns added at the end, keeping the first `count`; used to roll back an unfinished turn."""
-        stop = len(self.turns)
-        del self.turns[count:]
-        if self._listener is not None and count < stop:
-            self._listener.turns_dropped(count, stop)
+    def drop_current_turn(self) -> None:
+        """Drop the open (last) turn: roll back a turn that did not finish.
+
+        The turn in progress is always the last one, also after compaction ran during it: compaction always keeps
+        the newest turn, and nothing starts a turn while one is running.
+        """
+        turn = len(self.turns) - 1
+        del self.turns[turn]
+        if self._listener is not None:
+            self._listener.turn_dropped(turn)
 
     def compact(self, count: int, summary: Message) -> None:
         """Replace the first `count` turns with one summary turn, `summary` its only message, and strip thinking

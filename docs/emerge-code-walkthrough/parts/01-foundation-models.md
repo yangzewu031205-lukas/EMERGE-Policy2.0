@@ -365,7 +365,7 @@
 | `require_parsed(resp, base_url)` | `resp` 是 `str` 时抛上表那条 `ModelError` | `emerge/models/base.py:153-159` |
 | `without_read_limit(timeout)` | 生成一个同类型的 Timeout：`read=None`，`connect` / `write` / `pool` 不变。所有非流式请求（包括 `_ping(False)`）都用它 | `emerge/models/base.py:162-169` |
 | `speed_params(provider, speed)` | `standard` → `{}`；不在 `speeds` 里 → `ModelError("<provider> / <api_mode> does not support speed '<speed>'")`；否则返回该档位的参数 | `emerge/models/base.py:172-177` |
-| `read_image(image, image_root)` | 先 `expanduser`。相对路径且给了 `image_root` 时拼到它下面；`image_root` 为 `None` 时相对当前目录。读文件出现 `OSError` → `ModelError("cannot read image <path>: …")`（实测）。MIME 按扩展名猜，猜不出时用 `image/png`。不检查文件内容是不是图片，例如 `.txt` 会以 `text/plain` 发出 | `emerge/models/base.py:180-190` |
+| `read_image(image, image_root)` | 文件位置由 `image_path(image, image_root)` 给出：先 `expanduser`，相对路径且给了 `image_root` 时拼到它下面；`image_root` 为 `None` 时相对当前目录（`RecentImages` 用同一个函数判断文件还在不在）。读文件出现 `OSError` → `ModelError("cannot read image <path>: …")`（实测）。MIME 按扩展名猜，猜不出时用 `image/png`。不检查文件内容是不是图片，例如 `.txt` 会以 `text/plain` 发出 | `emerge/models/base.py:180-196` |
 | `image_data_url(image, image_root)` | 返回 `data:<mime>;base64,<数据>` | `emerge/models/base.py:193-195` |
 | `parse_arguments(raw)` | `None` 或空串 → `{}`；JSON 解析失败 → `{"_raw": raw}`；解析结果不是对象（数组、数字、字符串、`null`）→ `{"_raw": raw}`（实测） | `emerge/models/base.py:198-205` |
 
@@ -513,7 +513,7 @@
 | `httpx.TransportError` / `httpx2.TransportError`（`ReadTimeout`、`RemoteProtocolError` 等） | 读流过程中静默超时或断线，SDK 不包装、直接抛出（HANDOFF.md:553） | 是（实测） | 退避 | `emerge/models/retry.py:55,61-62` |
 | 状态码为 408 / 409 / 429 / ≥ 500 的 `APIStatusError`（包括 Anthropic 的 529） | HTTP 状态错误 | 是（实测 408、409、500、503、529） | 有数字形式的 `retry-after` 就用它，否则退避 | `emerge/models/retry.py:63-64` |
 | 其他状态码的 `APIStatusError`（400、401、403、404、413、422…） | — | 否（实测 401） | — | `emerge/models/retry.py:63-65` |
-| Anthropic 流中途的 `event: error`（例如 `overloaded_error`） | SDK 用流响应的状态码 200 构造 `APIStatusError` | 否：200 不在可重试的状态码里（实测） | — | `emerge/models/retry.py:64` |
+| Anthropic 流里的 `event: error`（例如 `overloaded_error`） | SDK 用流响应的状态码 200 构造 `APIStatusError`；状态码 < 400 就按 `error.type` 判断（`_in_stream`） | `rate_limit_error`、`api_error`、`timeout_error`、`overloaded_error` 是；其他类型否（实测，2026-12-02） | 退避 | `emerge/models/retry.py:58-68` |
 | OpenAI 流中途带 `error` 键的 SSE | SDK 抛 `openai.APIError`（不是状态错误） | 否（实测） | — | `emerge/models/retry.py:65` |
 | 其他 SDK 异常（例如 `APIResponseValidationError`） | — | 否 | — | `emerge/models/retry.py:65` |
 | `ModelError` 及其子类（provider 自己抛的：`response.failed`、流没有最终响应、非 JSON 回包、读图失败、请求级 speed 不支持、`ModelAPIModeError`） | — | 否；原样上抛，不再包装 | — | `emerge/models/retry.py:77-78,107-108` |
@@ -522,7 +522,7 @@
 | 可重试的错误，但已经交出过事件（仅 `retry_stream`） | — | 否 → `ModelError`（实测） | — | `emerge/models/retry.py:110-111` |
 | 可重试的错误，但 `attempt >= max_retries` | — | 否 → `ModelError("model request failed after N attempt(s): <描述>")`，`__cause__` 是原始异常 | — | `emerge/models/retry.py:80-81,110-111,140-141` |
 
-`<描述>` 的格式：超时（httpx / httpx2 的 `TimeoutException`）写 `<类名>: no data from the service within the time limit`；状态错误写 `HTTP <状态码>: <message>`；其他写 `<类名>: <str(error)>`（`emerge/models/retry.py:132-137`）。
+`<描述>` 的格式：超时（httpx / httpx2 的 `TimeoutException`）写 `<类名>: no data from the service within the time limit`；Anthropic 流里的错误写 `<错误类型> sent in the stream: <message>`；状态错误写 `HTTP <状态码>: <message>`；其他写 `<类名>: <str(error)>`（`emerge/models/retry.py:136-152`）。
 
 ### 退避
 
@@ -621,7 +621,7 @@
 
 | # | 疑点 | 证据 |
 |---|---|---|
-| 1 | Anthropic 在流中途发来的错误不会重试。`overloaded_error` 这类以 SSE `event: error` 形式到达的错误，SDK 按流响应的状态码 200 构造 `APIStatusError`；`is_retryable` 只认 408 / 409 / 429 / ≥ 500，所以即使一个增量都还没交出，也只试 1 次就报 `ModelError`。决策记录写的是 5xx / 429 可重试（HANDOFF.md:132） | `emerge/models/retry.py:63-64`；用模拟流实测，报错为 `failed after 1 attempt(s): HTTP 200: {… overloaded_error …}` |
+| 1 | 已修复（2026-12-02）：Anthropic 在流中途发来的错误不会重试。SDK 按流响应的状态码 200 构造 `APIStatusError`，原来 `is_retryable` 只认状态码，`overloaded_error` 只试 1 次就报 `ModelError`。现在状态码 < 400 时按错误类型判断；已交出增量之后仍不重试（会重复输出） | `emerge/models/retry.py:58-68`；模拟流实测：内容之前的 `overloaded_error`、`api_error` 第 2 次请求成功，`invalid_request_error` 和增量之后的过载不重试 |
 | 2 | 非 `ModelError` 的异常会绕过统一处理：不发 `model.finished`，不包装，不重试。例如 Chat 非流式回包的 `choices` 为空时抛 `IndexError`；`extra` 里有 SDK 不认的键时抛 `TypeError`；回包缺字段时可能抛 `AttributeError` 或 `ValidationError`。HANDOFF.md:498 记录过同类现象，当时只修了“回包是字符串”这一种情况 | `emerge/models/client.py:59`；`emerge/models/providers/openai/chat_completions.py:134`；实测 `IndexError` 时只有 `model.started` 事件 |
 | 3 | 空 `api_key` 的处理，计划与代码不一致：phase-02-models.md:89 写的是“为空字符串时不传给 SDK（本地模型）”，代码则抛 `ConfigError`（与 HANDOFF.md:130 一致）；`Application.create` 还会先用 `api_key_missing` 拦下空白 key。按计划写法配置本地模型会被拒绝 | `emerge/models/factory.py:47-48`；`emerge/config.py:217-227`；`emerge/application.py:283-284` |
 | 4 | `Retry-After` 没有完全遵守：等待时长被截到 30 s；HTTP 日期格式不解析，退回指数退避；`retry-after-ms` 不读。决策记录写的是“遵守 Retry-After”（HANDOFF.md:132） | `emerge/models/retry.py:30-33,122-129` |

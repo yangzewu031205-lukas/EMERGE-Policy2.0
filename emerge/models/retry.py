@@ -54,12 +54,16 @@ _UNLIMITED = RateLimiter()
 # httpx2, the Anthropic SDK's own HTTP library, for Anthropic.
 _TRANSPORT_ERRORS = (httpx.TransportError, httpx2.TransportError)
 _PROVIDER_ERRORS = (openai.OpenAIError, anthropic.AnthropicError, *_TRANSPORT_ERRORS)
+# The Anthropic error types a later attempt may get past: the ones of 429, 500, 504 and 529.
+_RETRYABLE_ANTHROPIC_TYPES = frozenset({"rate_limit_error", "api_error", "timeout_error", "overloaded_error"})
 
 
 def is_retryable(error: BaseException) -> bool:
     # Connection errors include the SDKs' timeouts: no connection, or no data at all for too long.
     if isinstance(error, (openai.APIConnectionError, anthropic.APIConnectionError, *_TRANSPORT_ERRORS)):
         return True
+    if isinstance(error, anthropic.APIStatusError) and _in_stream(error):
+        return error.type in _RETRYABLE_ANTHROPIC_TYPES
     if isinstance(error, (openai.APIStatusError, anthropic.APIStatusError)):
         return error.status_code in (408, 409, 429) or error.status_code >= 500
     return False
@@ -132,9 +136,20 @@ def _retry_after(error: BaseException) -> float | None:
 def _describe(error: BaseException) -> str:
     if isinstance(error, (httpx.TimeoutException, httpx2.TimeoutException)):
         return f"{type(error).__name__}: no data from the service within the time limit"
+    if isinstance(error, anthropic.APIStatusError) and _in_stream(error):
+        return f"{error.type} sent in the stream: {error.message}"
     if isinstance(error, (openai.APIStatusError, anthropic.APIStatusError)):
         return f"HTTP {error.status_code}: {error.message}"
     return f"{type(error).__name__}: {error}"
+
+
+def _in_stream(error: anthropic.APIStatusError) -> bool:
+    """Whether Anthropic sent the error as an `error` event of a stream already under way.
+
+    The SDK builds that error from the stream's own response, so its status code is the stream's 200 and only
+    the error's type says what went wrong.
+    """
+    return error.status_code < 400
 
 
 def _model_error(error: BaseException, attempt: int) -> ModelError:

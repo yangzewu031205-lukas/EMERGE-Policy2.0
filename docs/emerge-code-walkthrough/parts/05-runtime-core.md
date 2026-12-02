@@ -166,7 +166,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | 循环节点：`iter_input_messages` 因输入关闭正常结束，之后返回结局 | finished | finished | — | context.py:282, 286-287 |
 | 循环节点：等待时输入关闭，`InputClosed` 没接住 | failed | failed | stopped | context.py:216-217 |
 | 循环节点：等待超时，`WaitTimeout` 没接住 | failed | failed | stopped | context.py:419-421 |
-| 循环节点：循环体只有同步工作加 `wait_for_run_permission()` | 收不到 control（见疑点） | — | 到 stop_timeout 强杀，stopped（实验 E7） | context.py:361-364 |
+| 循环节点：循环体只有同步工作加 `wait_for_run_permission()` | 停在下一次 `wait_for_run_permission()`：它先让出一次事件循环，control 先生效（2026-12-02 修复，见疑点 4） | — | stopped，teardown 照跑 | context.py:364-372 |
 
 ### `load_node_class`（process.py:226-249）
 
@@ -416,7 +416,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | `wait_for_main_agent_message(timeout)` | 取下一条；与 take 共用队列，每条只交一次 | `WaitTimeout` | 抛 `StopRequested`（队列里有消息也一样） |
 | `set_status_snapshot(data)` | 发 snapshot，库里覆盖写 | 不可序列化 → `NodeError` | 照常 |
 | `ref_dir(ref)` | 算出 `runs/<run>/nodes/<producer>/<producer_instance>/<port>/<key>/` | 只算路径，不创建目录（`emerge/storage/artifacts.py:84-90`） | — |
-| `wait_for_run_permission()` | 没暂停：立即返回 True，不让出事件循环；暂停中：在 `_signal` 上等 | 不抛异常 | 返回 False |
+| `wait_for_run_permission()` | 先让出一次事件循环（`asyncio.sleep(0)`），已到的 control 先处理；没暂停：返回 True；暂停中：在 `_signal` 上等 | 不抛异常 | 返回 False |
 | `get_model_client()` | 第一次调用时用 `ctx.emitter` 建客户端（延迟导入 provider SDK） | | |
 | `aclose()` | 关模型客户端；由 process 在 teardown 之后调用 | 抛错的后果见疑点 | |
 
@@ -732,7 +732,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 
 3. **`void_asks` 与 `answer_ask` 并发会抛 KeyError，节点结束的后续处理被跳过。** `void_asks` 不持锁，遍历快照，每条之间 await 存储（bus.py:323-326）；这期间 `answer_ask` 可以 pop 同一实例的另一条提问（bus.py:303-304），轮到它时 `del self._asks[ask_id]` 抛 KeyError。E8 用假存储复现了 `KeyError('a2')`。在 `_finish` 里这会跳过 `_on_current_ended`（supervisor.py:846-848）：它喂的输入不关闭，这次也不推进启动边；随后的 disconnected 看到记录已终止，直接返回（supervisor.py:842-843）。端到端后果是按代码推断的，没有用真实进程复现。
 
-4. **只做同步工作、靠 `wait_for_run_permission()` 检查的循环，收不到暂停和停止。** 没暂停时 `wait_for_run_permission()` 不让出事件循环就返回 True（context.py:362-364）；control 消息要等事件循环运行 `receive` 才会设标志（bus.py:136; context.py:178-186）。E7：`while await ctx.wait_for_run_permission(): time.sleep(0.05)`，stop 后 3 s 被强杀，teardown 没跑。policies.py:16-19 的注释和 HANDOFF.md:442 都说"到达 `wait_for_run_permission()` 就能停"。同理，这种循环里 `take_main_agent_messages()` 也拿不到新消息。
+4. **已修复（2026-12-02）：只做同步工作、靠 `wait_for_run_permission()` 检查的循环，收不到暂停和停止。** 原来没暂停时 `wait_for_run_permission()` 不让出事件循环就返回 True，而 control 消息要等事件循环运行 `receive` 才会设标志（bus.py:136; context.py:178-186）。E7：`while await ctx.wait_for_run_permission(): time.sleep(0.05)`，stop 后 3 s 被强杀，teardown 没跑。现在它先 `await asyncio.sleep(0)`（context.py:364-372），同样的循环 stop 后在下一次检查就结束，暂停也停得住；这种循环里 `take_main_agent_messages()` 也随之拿得到新消息。
 
 5. **节点进程 fork 出的子进程拿着管道副本时，`exited` 要等它退出，强杀后的这次等待没有上限。** EOF 要等子端的所有副本都关闭（process.py:112-115 的注释），`exited` 只在收到 disconnected 之后的 `_reap` 里设（supervisor.py:617-624; process.py:138-143）；`_await_exit` 强杀后的 `await process.exited.wait()` 不带超时（supervisor.py:834-835），而 `kill()` 只杀节点进程本身。E5：节点用 fork 起一个睡 6 s 的子进程后返回，记录立即是 finished，空闲却晚了 6 s。stop、shutdown、替换后新实例的启动都会被这样拖住（本项目环境 Python 3.11 在 Linux 上的 multiprocessing 默认就是 fork）。
 

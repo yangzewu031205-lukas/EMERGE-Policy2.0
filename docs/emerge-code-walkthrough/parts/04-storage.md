@@ -159,7 +159,7 @@
 |---|---|---|---|
 | `append_message(turn, message, *, summary=False)` | 取一个 `message_seq`，插一行。`is_summary` 按参数，另外两个标记为 0 | 库里没有会话时抛 `StorageError`，计数器不变。`turn` 不校验：负数会写进库，然后返回值和之后的 `load_messages` 都抛 `ValidationError`（实验）。用 `summary=True` 直接写摘要时，前面的行不会被标成 compacted，但 `load_messages` 从最后一条摘要开始读，所以也读不到它们（实验） | session.py:200（`turn_started` 和 `messages_appended` 都走这里） |
 | `compact_messages(summary, kept)` | 在一个事务里依次：① 把所有 `is_compacted=0` 的行标为 1（包括已丢弃的）；② 插摘要行，`turn` 固定为 0，`is_summary=1`；③ 按 `kept` 的顺序逐条插入，轮号用调用方给的。返回新插入的行 | 库里没有会话时抛 `StorageError`。`kept` 为空时只插摘要。还没有消息时也照样插摘要。`dump_model` 在事务内调用，`kept` 里某条序列化失败时整个事务回滚，标记和计数器都不变。如果 `kept` 里有轮号 0，读回时它会和摘要并成同一轮；阶段 8 给的是压缩后的新下标，从 1 开始（agent/messages.py:90） | session.py:153 |
-| `discard_turn(turn)` | 把该轮里 `is_compacted=0 AND is_discarded=0` 的行标为 `is_discarded=1`，返回改了几行 | 不查会话。重复调用返回 0（实验）。只影响压缩之后的行：压缩前同一轮号的旧行已经是 compacted，不受影响。如果丢弃第 0 轮（摘要），之后 `load_messages` 找不到摘要，只返回剩下未压缩的行（实验中为空） | session.py:150（`turns_dropped(start, stop)` 对每一轮各调一次） |
+| `discard_turn(turn)` | 把该轮里 `is_compacted=0 AND is_discarded=0` 的行标为 `is_discarded=1`，返回改了几行 | 不查会话。重复调用返回 0（实验）。只影响压缩之后的行：压缩前同一轮号的旧行已经是 compacted，不受影响。如果丢弃第 0 轮（摘要），之后 `load_messages` 找不到摘要，只返回剩下未压缩的行（实验中为空） | session.py:150（`turn_dropped(turn)`） |
 | `load_messages()` | 取 `is_compacted=0 AND is_discarded=0` 的行，按 `seq` 升序，从其中最后一条 `is_summary=1` 的行开始返回；没有摘要就从第一行开始 | 没有消息返回 `()`。某行 JSON 不合法或轮号为负时抛 `ValidationError` | session.py:113（之后由 session.py:222-231 的 `history_from_rows` 把轮号相同的连续行合成一轮） |
 
 | 情况 | 结果 | 位置 |

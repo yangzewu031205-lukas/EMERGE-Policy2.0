@@ -207,10 +207,10 @@ History 每变一次，`Session` 把对应的写库排进一个后台队列，�
 
 | # | 问题 | 后果 | 位置 | 确认 |
 |---|---|---|---|---|
-| A1 | `wait_for_run_permission()` 没暂停时直接返回 `True`，不让出事件循环；而暂停、停止指令要等事件循环运行 `receive` 才生效 | 循环体只做同步工作（比如阻塞的 IK 调用、`time.sleep`）、只靠这个调用当检查点的节点，永远收不到暂停和停止：`stop_timeout` 后被强杀，teardown 不跑。在开头加 `await asyncio.sleep(0)` 即可 | `emerge/runtime/context.py:361-366`；`emerge/runtime/bus.py:136` | 代码 + 实验 |
-| A2 | 重试只按 HTTP 状态码判断。Anthropic 在流中途用 `event: error` 发来的错误（如 `overloaded_error`），SDK 按原响应的 200 构造异常 | Claude 负载高时常见的过载错误不重试，一次失败就报 `ModelError` | `emerge/models/retry.py:59-65` | 代码 + 实验 |
-| A3 | 图片在消息里只存路径，每次构造请求时才读文件 | 历史里引用过的图片一旦被删或移走，之后每次请求都失败，直到压缩把那一轮去掉。节点覆盖或删除自己的产物会触发。memory 不会：全局 memory 的图按内容复制进对话，单任务 memory 删条目时图片文件留着（2026-11-25） | `emerge/models/base.py:180-190` | 代码 + 实验 |
-| A4 | 一轮开始时记下的 `turn_index` 是绝对下标；同一轮里压缩把 ≥2 轮并成 1 轮后，轮数变少 | 这时中断或取消，`truncate_to_turn_count(turn_index)` 什么都不删：被取消的半轮留在 History 和库里，可能留下没有结果的 tool_call，之后每次请求都带着它 | `emerge/agent/loop.py:98,121,145,151`；`emerge/agent/messages.py:76-81` | 代码 + 实验 |
+| A1 | 已修复（2026-12-02）：`wait_for_run_permission()` 每次先 `await asyncio.sleep(0)` 让出一次事件循环，管道读线程投来的暂停、停止先生效 | — | `emerge/runtime/context.py:364-372` | 代码 + 实验 |
+| A2 | 已修复（2026-12-02）：Anthropic 流里的 `event: error`（SDK 按流响应的 200 构造异常，`_in_stream`）改按错误类型判断，`rate_limit_error`、`api_error`、`timeout_error`、`overloaded_error` 重试；已交出增量之后照旧不重试 | — | `emerge/models/retry.py:58-68,146-152` | 代码 + 实验 |
+| A3 | 已修复（2026-12-02）：图片在消息里仍只存路径、发请求时才读；文件不在了，`RecentImages` 把它换成一行 `[image not sent, its file is gone: <路径>]`，其后的 thinking 块照旧去掉。文件被覆盖时发出去的是新内容，这一点没变 | — | `emerge/agent/middleware.py:139-165`；`emerge/models/base.py:180` | 代码 + 实验 |
+| A4 | 已修复（2026-12-02）：回滚改成 `drop_current_turn()`，去掉最后一轮。正在跑的轮总是最后一轮：压缩总留下最新一轮，轮中途也不会开新轮。监听回调随之改为 `turn_dropped(turn)` | — | `emerge/agent/loop.py:143,149`；`emerge/agent/messages.py:86-96` | 代码 + 实验 |
 | A5 | 已不存在：2026-11-25 记忆改成全局 memory 和单任务 memory，记忆检索和它的切词一起去掉了 | — | — | — |
 | A6 | 控制通道的 `else` 分支接住 interrupt、pause、resume 以外的任何字符串，按 stop 执行；`ControlAction` 只是类型注解 | TUI 只传四个固定的字符串（`tui/app.py:464-467`），不会出错；别的调用方传一个拼错的命令（如 `"Pause"`）会停掉整个运行。要在入口校验 | `emerge/agent/control.py:113-121` | 代码 + 实验 |
 | A7 | 打开会话时，`load_pinned_code` 只在"注册表里已有来自文件的当前实现"时才把它还原 | 全新进程里生成类型都还没注册，加载的固定版本就成了当前实现：只固定 v1 时，即使 v2 存在，目录也显示 v1，之后不写 `code` 的新节点会固定到 v1。应用打开对话时先用 `load_registry` 把对话文件夹 `code/` 下各类型的全部版本按顺序注册（最新的成为当前实现），再打开会话，所以经应用打开时不会发生（`emerge/application.py:259-275`） | `emerge/runtime/checkpoint.py:180-193`；`emerge/graph/registry.py:203` | 代码 + 实验 |
