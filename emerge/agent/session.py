@@ -146,9 +146,8 @@ class Session:
         for message in messages:
             self._append(turn, message)
 
-    def turns_dropped(self, start: int, stop: int) -> None:
-        for turn in range(start, stop):
-            self._queue(partial(self.storage.discard_turn, turn))
+    def turn_dropped(self, turn: int) -> None:
+        self._queue(partial(self.storage.discard_turn, turn))
 
     def compacted(self, summary: Message, kept: Sequence[tuple[int, Message]]) -> None:
         self._queue(partial(self.storage.compact_messages, summary, list(kept)))

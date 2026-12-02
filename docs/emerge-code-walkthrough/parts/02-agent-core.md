@@ -33,7 +33,7 @@
 | `append_messages_to_current_turn(*messages)` | 追加到最后一轮 | |
 | `flatten_messages()` | 全部消息按顺序展平 | `RequestBuilder.build` 每次请求都调用 |
 | `native_items()` | 汇总所有消息上的原生 item | 目前没有调用方。原生 item 跟着产生它的 assistant 消息送回，`ModelRequest.native_items` 保持为空 |
-| `truncate_to_turn_count(count)` | 只保留前 `count` 轮 | 用于回滚没完成的轮 |
+| `drop_current_turn()` | 去掉最后一轮 | 用于回滚没完成的轮：正在跑的轮总是最后一轮，压缩之后也是 |
 | `awaiting_tool_results()` | 最后一轮里最后一条回复的工具调用是否还没都得到结果 | 主 Agent 和 robot_agent 在边界上往历史里插消息之前都先查它：provider 只接受紧跟在调用后面的工具结果 |
 | `compact(count, summary)` | 前 `count` 轮换成一个摘要轮，`summary`（一条消息）是它唯一的消息，然后对所有轮去 thinking | 只用于压缩；摘要消息由 `Compactor` 拼好 |
 | `replace_oldest_turns_with_summary(count, summary)`、`strip_thinking()` | `compact` 拆开的两步 | 单独调用时不通知监听者 |
@@ -47,7 +47,7 @@
 |---|---|---|
 | `turn_started(turn, message)` | `start_turn` 之后 | 新轮下标、首条消息 |
 | `messages_appended(turn, messages)` | `append_messages_to_current_turn` 之后，且 `messages` 不为空 | 最后一轮的下标、追加的消息 |
-| `turns_dropped(start, stop)` | `truncate_to_turn_count` 真的删掉了轮 | 删掉的是第 `start` 到 `stop-1` 轮 |
+| `turn_dropped(turn)` | `drop_current_turn` 去掉了第 `turn` 轮 | 总是当时的最后一轮 |
 | `compacted(summary, kept)` | `compact` 做完后调用一次 | `summary` 是新的第 0 轮消息；`kept` 是第 1 轮起每条消息的 `(压缩后的轮下标, 消息)`，已经去掉 thinking |
 
 ### 情况表
@@ -56,7 +56,7 @@
 |---|---|---|
 | 历史为空时调用 `append_messages_to_current_turn(m)` | 先建一个空 `Turn` 再追加；监听者只收到 `messages_appended(0, …)`，收不到 `turn_started`（实测） | `emerge/agent/messages.py:63-67` |
 | 调用 `append_messages_to_current_turn()` 时不带消息 | 不通知；如果历史为空，会留下一个空轮 | `emerge/agent/messages.py:63-67` |
-| `truncate_to_turn_count(count)` 且 `count` ≥ 当前轮数 | 什么都不删，也不通知 | `emerge/agent/messages.py:78-81` |
+| `drop_current_turn()` 时历史为空 | 不会发生：`run_turn` 先开轮，`continue_turn` 在历史为空时转给 `run_turn` | `emerge/agent/loop.py` |
 | `replace_oldest_turns_with_summary(count)` 且 `count` ≤ 0 或大于轮数 | 抛 `ValueError("cannot replace N of M turns")` | `emerge/agent/messages.py:98-99` |
 | 同上，`count` 等于轮数 | 允许，所有轮合成一个摘要轮。`Compactor` 不会这样调用，它至少保留最新 1 轮 | `emerge/agent/messages.py:98-101` |
 | 摘要文字带首尾空白 | `strip()` 后接在前缀后面 | `emerge/agent/messages.py:100` |
@@ -375,12 +375,13 @@
 
 ### `RecentImages`
 
-历史里的每张图（相机图、工具做出的图、打开的图）之后的每次请求都会重发。`RecentImages(limit, keep)` 只改发出去的请求，历史不动：
+历史里的每张图（相机图、工具做出的图、打开的图）之后的每次请求都会重发。`RecentImages(limit, keep, image_root)` 只改发出去的请求，历史不动：
 
 | 项 | 内容 | 位置 |
 |---|---|---|
 | 规则 | 请求里的图数 `count` 小于 `limit` 时原样发；否则最旧的 `(count - keep) // (limit - keep) * (limit - keep)` 张换成一行 `\n[earlier image, not sent again: <路径>]`。`limit=20, keep=5` 时：图数 1～19 全发；到 20 张时最旧的 15 张换掉，剩 5 张；再涨到 34 张都只换那 15 张；到 35 张时换掉 30 张，又剩 5 张 | `emerge/agent/middleware.py:123-146` |
 | 为什么分批 | 换掉哪些只由图数决定，总是最旧的那批，所以两次清理之间每次请求的开头都和上一次一样，缓存照常命中。一张一张地换，每次请求开头都会变；实测（2026-11-22，当时配置的 OpenAI 兼容中转、gpt-6-astra）这种情况下这次请求一个 token 都不命中缓存，连前面没改的部分也不命中 | 同上 |
+| 文件不在了 | 历史里的图只记路径，每次发请求才读文件（`image_root` 是对话文件夹，和模型客户端一样，路径解析共用 `emerge/models/base.py` 的 `image_path`）。文件被删或移走的图换成一行 `\n[image not sent, its file is gone: <路径>]`，不论新旧；它照样算进 `count`，分批不受影响。所有图都在、也没到 `limit` 时原样返回同一个请求（2026-12-02，修复导读 A3） | `RecentImages.apply` |
 | 思考块 | 第一张被换掉的图之后的消息，去掉 Anthropic 的 thinking 块（`strip_thinking`），理由同压缩：前面的文字变了，签名就对不上 | 同上；`emerge/agent/messages.py:123-139` |
 | 固定开头里的图 | 请求的前 `preamble_messages` 条（system 和全局 memory）原样发出，里面的图不算进 `count`，也从不换，所以全局 memory 的图每次都在、开头不变。之后的图都算，单任务 memory 的图（`add_memory` 的结果里、压缩后摘要后面的）也一样，旧了换成一行路径（验收脚本实测） | `RecentImages.apply` |
 | `apply(request)` | 同步版本，`before_model` 就是调它。主 Agent 的旁路请求（回答节点提问的 `fork_request`）不经过中间件链，也调它，所以旁路请求的开头和主对话一致 | `emerge/agent/middleware.py:123`；`emerge/agent/agent.py:572` |
@@ -487,7 +488,7 @@
 ### 一轮的步骤（`run_turn`）
 
 1. 输入可以是 `str`、一条 `Message` 或一组 `Message`（`TurnInput`）：`str` 转成 `Message.user`，`Message` 原样使用、不检查 role，一组消息按顺序使用，空列表抛 `ValueError("a turn needs at least one message")`（`emerge/agent/loop.py:30, 266-273`）。
-2. 记下 `turn_index = 当前轮数`，用第一条 `start_turn` 新开一轮，其余用 `append_messages_to_current_turn` 追加到同一轮；所以它们都在第一次模型调用之前进入历史（`emerge/agent/loop.py:97-101`）。
+2. 用第一条 `start_turn` 新开一轮，其余用 `append_messages_to_current_turn` 追加到同一轮；所以它们都在第一次模型调用之前进入历史（`emerge/agent/loop.py:97-101`）。
 3. 每条输入各发一次 `agent.message`，`role="user"`，只带文字（`emerge/agent/loop.py:102-103`）。
 4. 依次调用每个中间件的 `on_turn_start`（`emerge/agent/loop.py:140`）。
 5. 每次迭代开头依次检查：boundary hook → 是否已请求关闭 → 限额（`emerge/agent/loop.py:169-174`）。
@@ -542,7 +543,7 @@
 | `stop` | 回复里没有工具调用 | 保留 | 调用 | `TurnResult` |
 | 限额（4 种） | 见 state.py 的预算表 | 保留，每个 tool_call 都有结果 | 调用 | `TurnResult` |
 | `closed` | 调了 `close_turn()` | 保留已经完成的部分（见下表） | 调用 | `TurnResult` |
-| `cancelled`（hook 触发） | boundary hook 返回 `False` | 执行 `truncate_to_turn_count(turn_index)`，监听者收到 `turns_dropped`（本轮压缩过时可能删不掉，见疑点 1） | 调用 | `TurnResult(text="", tool_calls=[])` |
+| `cancelled`（hook 触发） | boundary hook 返回 `False` | 执行 `drop_current_turn()`，监听者收到 `turn_dropped` | 调用 | `TurnResult(text="", tool_calls=[])` |
 | `cancelled`（取消或停止） | 任务被 `cancel()`，或者工具、中间件抛了 `StopRequested` | 同上 | 调用；`on_turn_end` 自己又被取消时会吞掉这个取消 | 原来的异常重新抛出（`CancelledError` / `StopRequested`） |
 | 其他异常 | `ModelError`，或者中间件、hook、运行信息回调、指令片段抛出的异常 | **不回滚**，本轮已写入的内容保留 | 不调用 | 异常抛出 |
 
@@ -577,7 +578,7 @@
 | 情况 | 处理 | 位置 |
 |---|---|---|
 | 历史为空 | 和 `run_turn` 一样 | `emerge/agent/loop.py:118-119` |
-| 历史不为空 | 把输入（一条或一组，同 `run_turn`）追加到最后一轮末尾（监听者收到 `messages_appended`），每条发一次 `agent.message(user)`，令 `turn_index = 最后一轮的下标`，然后接着跑 | `emerge/agent/loop.py:120-125` |
+| 历史不为空 | 把输入（一条或一组，同 `run_turn`）追加到最后一轮末尾（监听者收到 `messages_appended`），每条发一次 `agent.message(user)`，然后接着跑；取消时 `drop_current_turn()` 连同关闭前的部分整轮丢掉 | `emerge/agent/loop.py:120-125` |
 | 预算 | `iterations` 和 `executed` 从 0 开始计 | `emerge/agent/loop.py:165-166` |
 | 续跑被取消 | 整个最后一轮都丢掉，包括续跑之前的部分（实测） | `emerge/agent/loop.py:145, 151` |
 | 续跑被关闭 | 全部保留 | `emerge/agent/loop.py:208-209` |
@@ -713,7 +714,7 @@ skill 跟着 agent 的代码走，放在它旁边的 `skills/` 文件夹里，�
 
 ### 可能的 bug 和没处理的情况（1–7 都实测过）
 
-1. **本轮压缩折叠了 2 轮或更多之后再取消，回滚不起作用。** `turn_index` 是在压缩之前记下的（`emerge/agent/loop.py:98, 121`），压缩让轮数减少了"折叠的轮数 − 1"（`emerge/agent/context.py:180`）；取消时调用的 `truncate_to_turn_count(turn_index)`（`emerge/agent/loop.py:145, 151`）在 `turn_index ≥ 当前轮数` 时什么都不删，监听者也收不到 `turns_dropped`（`emerge/agent/messages.py:79-81`）。实测有两种结果：模型调用中取消，历史里留下 `turn2: U('cancel me')`；boundary hook 在工具前返回 `False`，历史里留下 `A(calls=['fast'])` 却没有对应的结果，之后每次请求都会带着这个没答复的 tool_call（`emerge/agent/loop.py:193` 的注释说每个 tool call 都需要结果）。只折叠 1 轮时下标不变，回滚正常（实测）。在主 Agent 里，这对应的情形是：某次模型调用前做了压缩，之后用户中断；如果中断时有工具在执行，`TurnControl` 不会取消任务，而是等到下一个边界由 hook 返回 `False`（`emerge/agent/control.py:75-78`、`emerge/agent/agent.py:494-495`）。
+1. **已修复（2026-12-02）：本轮压缩折叠了 2 轮或更多之后再取消，回滚不起作用。** 原来 `turn_index` 是在压缩之前记下的，压缩让轮数减少了"折叠的轮数 − 1"，取消时 `truncate_to_turn_count(turn_index)` 什么都不删：模型调用中取消，历史里留下 `U('cancel me')`；boundary hook 在工具前返回 `False`，留下没有结果的 `A(calls=['fast'])`，库里也一样。现在回滚是 `drop_current_turn()`（`emerge/agent/messages.py:86-96`），正在跑的轮总是最后一轮（压缩总留下最新一轮）；两种情形和写库后读回都实测干净。
 2. **压缩之后，这次模型调用没完成（被取消或关闭）时，精确计数记下的是一对对不上的值。** `before_model` 已经记下压缩后的消息条数（`emerge/agent/middleware.py:131`），但 `after_model` 没有执行，`_input_tokens` 还是压缩前那次响应的值；它为 0 时会退回用 `result.usage.input_tokens`，而这个值包含摘要调用（`emerge/agent/middleware.py:141`）。实测记下的是 `(5, 50)`，其中 50 是摘要调用的 input。这之后的估算会偏高或偏低，直到下一次调用成功为止。
 3. **压缩之后，同一轮里会重复追加运行信息。** `rebuild_preamble` 的注释说压缩去掉了旧的运行信息，但当前轮总会被保留（`emerge/agent/context.py:163-170`），本轮刚追加的那条还在。`_last_info` 被清空后，下一次请求又追加了一条相同的。实测当前轮是 `U('q') U('RUN INFO v1') A(calls) T U('RUN INFO v1') A('done')`。前缀没有被破坏，只是多了一条消息。
 4. **在两个工具调用之间发生的非取消类异常，会在历史里留下没有结果的 tool_call。** `_drive` 只处理 `_Cancelled`、`CancelledError` 和 `StopRequested`（`emerge/agent/loop.py:143-155`）。如果中间件的 `wrap_tool_call` 或 boundary hook 在同一回复的两个调用之间抛异常，实测历史为 `A(calls=[fast, fast, fast]) T[c1]`。主 Agent 把这样的轮记为 `error`，会话回到 idle（`emerge/agent/agent.py:476-486`），之后的请求都会带着这两个没答复的调用。`StaleCallGuard` 现在只比较意图计数，不再检查路径，不会抛异常（`emerge/agent/agent.py:134-138`）；`Approval` 会把 `tool.approval` 抛的异常转成错误结果（`emerge/agent/permissions.py:95-98`），但界面给的 `approver` 抛的异常不接（`emerge/agent/permissions.py:106`），按代码推断这是主 Agent 里能触发的地方（未实测）。`ModelError` 不会造成这种不配对，因为它在调模型时抛出，那时所有工具结果都已经写入了。
@@ -727,5 +728,5 @@ skill 跟着 agent 的代码走，放在它旁边的 `skills/` 文件夹里，�
 9. skill 正文的注入方式：计划（`phase-03-agent-core.md:54`）和决策记录［阶段 3 补充］（HANDOFF.md:160）都说通过 `context.py` 的运行信息回调追加；代码里是 `use_skill` 工具返回正文（`emerge/agent/tools/catalog.py:58-82`），`skills.py` 只提供 `list` 和 `get`。阶段 8 的记录说明了这一改动（HANDOFF.md:821）。
 10. 计划写 checkpoint hook（代码里现名 boundary hook）"在每次调用模型前和每个工具执行前调用，用来在末尾追加新消息"（`phase-03-agent-core.md:98`）。但如果在同一回复的工具结果之间插入消息，tool_call 和结果就不再相邻了（Anthropic 要求 tool_result 排在 user 消息的最前面，见 `emerge/models/providers/anthropic/messages.py:186-187` 的注释）。循环不检查这一点（`emerge/agent/loop.py:197`），主 Agent 的 hook 自己避开了（`emerge/agent/agent.py:496-498`）。
 11. 精确计数的来源：计划写的是在 `on_turn_end` 里用 `TurnResult.usage` 更新（`phase-03-agent-core.md:74`）；代码用的是最后一次响应的 `input_tokens`，`TurnResult.usage` 只在它为 0 时作为后备（`emerge/agent/middleware.py:136, 141`）。决策记录（HANDOFF.md:153）说明了原因。
-12. 决策记录里的方法名和代码对不上：HANDOFF.md:148 写的是 `append` / `truncate` / `replace_prefix`，HANDOFF.md:155 写的是 `regenerate()`；代码里分别是 `append_messages_to_current_turn` / `truncate_to_turn_count` / `replace_oldest_turns_with_summary`（`emerge/agent/messages.py:61, 76, 96`）和 `rebuild_preamble()`（`emerge/agent/context.py`，2026-11-25 前叫 `rebuild_system_prompt()`）。
+12. 决策记录里的方法名和代码对不上：HANDOFF.md:148 写的是 `append` / `truncate` / `replace_prefix`，HANDOFF.md:155 写的是 `regenerate()`；代码里分别是 `append_messages_to_current_turn` / `drop_current_turn` / `replace_oldest_turns_with_summary`（`emerge/agent/messages.py:61, 76, 96`）和 `rebuild_preamble()`（`emerge/agent/context.py`，2026-11-25 前叫 `rebuild_system_prompt()`）。
 13. 工具描述的来源：决策记录［阶段 3］`@tool`（HANDOFF.md:149）写的是"首段作 description"；代码现在取 docstring 去掉参数段后的全部内容，并且要求每个参数都有 `Args` 条目、描述不能为空，否则定义时抛 `ToolError`（`emerge/agent/tool.py:76-78, 184-185, 210-220`）。

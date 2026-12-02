@@ -177,11 +177,15 @@ def speed_params(provider: ModelProvider, speed: Speed) -> dict[str, Any]:
     return provider.speeds[speed]
 
 
+def image_path(image: ImagePart, image_root: Path | None) -> Path:
+    """The file of `image`: a relative path is taken from `image_root`."""
+    path = Path(image.path).expanduser()
+    return image_root / path if not path.is_absolute() and image_root is not None else path
+
+
 def read_image(image: ImagePart, image_root: Path | None) -> tuple[str, str]:
     """Return (media_type, base64 data) for an image path; a relative path is read from `image_root`."""
-    path = Path(image.path).expanduser()
-    if not path.is_absolute() and image_root is not None:
-        path = image_root / path
+    path = image_path(image, image_root)
     try:
         data = path.read_bytes()
     except OSError as e:

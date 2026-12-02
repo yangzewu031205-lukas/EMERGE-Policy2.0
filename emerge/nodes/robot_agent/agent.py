@@ -78,7 +78,15 @@ class RobotAgent:
             tools,
             RequestBuilder(context, self.history, tools.specs()),
             self.history,
-            MiddlewareChain([RecentImages(limit=node.config.agent.max_images, keep=node.config.agent.keep_images)]),
+            MiddlewareChain(
+                [
+                    RecentImages(
+                        limit=node.config.agent.max_images,
+                        keep=node.config.agent.keep_images,
+                        image_root=node.session_dir,
+                    )
+                ]
+            ),
             callbacks=node.emitter,
         )
 

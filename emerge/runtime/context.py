@@ -362,6 +362,9 @@ class RuntimeNodeContext:
         return ref_dir(self.session_dir, self.run_id, ref)
 
     async def wait_for_run_permission(self) -> bool:
+        # Pause and stop arrive as callbacks the pipe reader queues on this loop; yield once so a node whose
+        # loop does only blocking work between checkpoints still sees them here.
+        await asyncio.sleep(0)
         while not self._stop_requested:
             if not self._paused:
                 return True

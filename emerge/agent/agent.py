@@ -390,7 +390,9 @@ class MainAgent:
             max_context_tokens=self.config.agent.max_context_tokens,
             compact_threshold=self.config.agent.compact_threshold,
         )
-        self.recent_images = RecentImages(limit=self.config.agent.max_images, keep=self.config.agent.keep_images)
+        self.recent_images = RecentImages(
+            limit=self.config.agent.max_images, keep=self.config.agent.keep_images, image_root=self.session_dir
+        )
         # Keyed per session: one conversation, one cached prefix.
         self._cache_key = session.id
         self.loop = AgentLoop(

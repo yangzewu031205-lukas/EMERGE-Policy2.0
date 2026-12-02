@@ -197,6 +197,9 @@ class NodeContext(Protocol):
     async def wait_for_run_permission(self) -> bool:
         """Cooperative checkpoint: blocks while paused, returns False when a stop is requested.
 
+        Every call yields to the event loop first, so a pause or stop sent while the node did blocking work
+        (an IK call, `time.sleep`) takes effect at the next call.
+
         An instance started while paused (its whole run is paused, say) blocks here from the first
         call. Once a stop has been requested the instance ends as stopped however `run()` finishes: an
         outcome returned after that is only logged, never recorded, and fires no start edge.

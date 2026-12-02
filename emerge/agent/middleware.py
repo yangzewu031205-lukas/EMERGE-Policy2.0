@@ -5,6 +5,7 @@
 """
 
 from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from emerge.agent.context import Compactor, ContextBuilder, RequestBuilder
@@ -12,6 +13,7 @@ from emerge.agent.memory import TaskMemory
 from emerge.agent.messages import History, strip_thinking
 from emerge.agent.state import TurnContext
 from emerge.agent.tool import ToolResult
+from emerge.models.base import image_path
 from emerge.models.client import ModelClient
 from emerge.models.types import ImagePart, Message, ModelRequest, ModelResponse, TextPart, ToolCall
 
@@ -97,7 +99,8 @@ def _wrap_tool(middleware: AgentMiddleware, next_handler: ToolHandler) -> ToolHa
 
 
 class RecentImages(AgentMiddleware):
-    """Sends a request only its most recent images: older ones go as a line naming their file.
+    """Sends a request only its most recent images, and only those whose file is still there: the others go as a
+    line naming their file.
 
     Every image an agent is given (a camera's, one a tool made, one it opened) stays in its history and would
     be sent again with every later request. Once a request would carry `limit` images, all but the latest
@@ -108,9 +111,15 @@ class RecentImages(AgentMiddleware):
     nothing of it. The history keeps every image; only what is sent changes, as in Anthropic's computer-use
     demo, which takes its older screenshots out in chunks.
 
+    The history names an image by its file, and a request reads the file every time it is sent. A file
+    deleted or moved after its image entered the history (a node removing what it made, the user tidying the
+    folder) would make every later request fail; its image goes as a line saying so instead, whether or not it
+    is among the most recent. It still counts toward `limit`, so taking it out does not move the batches.
+
     The preamble (the system text and the global memory, agent/context.py) is left as it is: it must stay
-    the same in every request, so its images neither count toward `limit` nor are ever taken out. Every other
-    image counts, those a task memory keeps included.
+    the same in every request, so its images neither count toward `limit` nor are ever taken out. Its images
+    are the conversation's own copies (agent/memory.py), so their files stay. Every other image counts, those
+    a task memory keeps included.
 
     Anthropic thinking blocks after the first image taken out are dropped, as compaction drops them: a
     thinking block's signature no longer matches once the text before it has changed. A request an agent
@@ -118,36 +127,42 @@ class RecentImages(AgentMiddleware):
     so it starts as the loop's requests do.
     """
 
-    def __init__(self, *, limit: int, keep: int) -> None:
+    def __init__(self, *, limit: int, keep: int, image_root: Path) -> None:
         self.limit = limit
         self.keep = keep
+        # Where a relative image path is read from: the conversation's folder, as for the agent's model client.
+        self.image_root = image_root
 
     async def before_model(self, ctx: TurnContext, request: ModelRequest) -> ModelRequest | None:
         return self.apply(request)
 
     def apply(self, request: ModelRequest) -> ModelRequest:
-        """`request` as it is sent: with all but its most recent images as lines naming their files."""
+        """`request` as it is sent: with all but its most recent images, and those whose file is gone, as lines
+        naming their files."""
         start = request.preamble_messages
-        count = sum(len(message.images) for message in request.messages[start:])
-        if count < self.limit:
-            return request
+        images = [image for message in request.messages[start:] for image in message.images]
         batch = self.limit - self.keep
-        hidden = (count - self.keep) // batch * batch
+        hidden = (len(images) - self.keep) // batch * batch if len(images) >= self.limit else 0
+        if not hidden and all(image_path(image, self.image_root).is_file() for image in images):
+            return request
         changed = False
         messages: list[Message] = request.messages[:start]
         for message in request.messages[start:]:
             if changed:
                 message = strip_thinking(message)
-            if hidden and message.images:
+            if message.images:
                 content = []
                 for part in message.content:
+                    # On a line of its own: some providers send a message's text parts run together.
                     if isinstance(part, ImagePart) and hidden:
                         hidden -= 1
-                        # On a line of its own: some providers send a message's text parts run together.
                         part = TextPart(text=f"\n[earlier image, not sent again: {part.path}]")
+                    elif isinstance(part, ImagePart) and not image_path(part, self.image_root).is_file():
+                        part = TextPart(text=f"\n[image not sent, its file is gone: {part.path}]")
                     content.append(part)
-                message = message.model_copy(update={"content": content})
-                changed = True
+                if content != message.content:
+                    message = message.model_copy(update={"content": content})
+                    changed = True
             messages.append(message)
         return request.model_copy(update={"messages": messages})
 
