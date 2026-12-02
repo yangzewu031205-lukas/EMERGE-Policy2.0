@@ -40,6 +40,7 @@ robot/             机器人层，和 emerge 平级
   robodojo/        RoboDojo 驱动、manifest.json、config.json
 tui/               终端界面，为每个对话启动机器人底层
 third_party/RoboDojo   子模块
+tests/             pytest 测试：fakes/（假驱动 FakeDriver、脚本化模型 ScriptedProvider、假 Chat Completions 接口）、nodes.py（测试用节点类型）
 ```
 
 **依赖方向，必须守住：**

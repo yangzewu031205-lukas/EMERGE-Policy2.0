@@ -58,8 +58,22 @@ robodojo = [
     "scikit-learn",
 ]
 
+# The test suite (tests/): pip install -e ".[dev]", then pytest.
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+
 [project.scripts]
 emerge = "tui.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The repository root on sys.path, so tests import `tests.fakes` and node processes, spawned from the test process,
+# import the test node types by module.
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.hatch.metadata]
 # The robodojo extra points at the submodules by path.
