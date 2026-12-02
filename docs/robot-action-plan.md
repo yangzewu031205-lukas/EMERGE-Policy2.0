@@ -2,6 +2,7 @@
 
 更新记录：
 
+- 2026-12-02：第 2 项 `go_home` 做好了。原位不在驱动里写死，改为读 RoboDojo 运行中环境的 `default_joint_pos`（就是它开局时的关节目标，X5 全是 0），"各布局开局关节是不是都是 0"这一项因此不用再确认。
 - 2026-11-25：全局 memory 做好了（工作区的 `memory/MEMORY.md`），第 4 项不用再等，第 3 项做完就能画图放进去。
 - 2026-11-25：定下四项：`move_ee` 改用避障规划、`go_home`、夹爪视角的增量动作、夹爪方向示意图。都还没做；示意图要等静态 memory 做好。
 
@@ -9,10 +10,10 @@
 
 ## 0. 现状
 
-RoboDojo 的本体现在有四种动作：`move_joints`、`move_ee`、`set_gripper`、`stay`，定义在 `robot/robodojo/driver.py` 的 `ACTIONS`。
+RoboDojo 的本体现在有五种动作：`move_joints`、`move_ee`、`set_gripper`、`go_home`、`stay`，定义在 `robot/robodojo/driver.py` 的 `ACTIONS`。
 
 - `move_ee` 先解一次逆运动学，再在关节空间里走直线。所以末端走的是弧线，也不避障。
-- 没有回原位的动作。agent 不知道原位的关节值，只能凭记忆把手挪回去。
+- `go_home` 一步回到开局姿态（第 3 节）。
 - 所有位姿都在本体系里，要给绝对值。微调时 agent 得先把"再往前一点"换算成本体系的坐标和四元数。
 
 ## 1. 总览
@@ -20,7 +21,7 @@ RoboDojo 的本体现在有四种动作：`move_joints`、`move_ee`、`set_gripp
 | # | 加什么 | 做什么用 | 状态 |
 |---|---|---|---|
 | 1 | `move_ee` 改用避障规划 | 手臂伸向物体时绕开桌子 | 已定，未做 |
-| 2 | 回到原位：`go_home` | 做完任务一步回到开局姿态，满足 RoboDojo 的回原位判定 | 已定，未做，先做这个 |
+| 2 | 回到原位：`go_home` | 做完任务一步回到开局姿态，满足 RoboDojo 的回原位判定 | 已做 |
 | 3 | 夹爪视角的增量动作（12 个） | 最后几厘米的微调和做完后后退，agent 只填厘米或度数 | 已定，未做 |
 | 4 | 夹爪方向示意图 | 让 agent 看着腕部相机画面就知道该用第 3 项的哪个动作 | 已定，未做，等第 3 项 |
 
@@ -33,11 +34,11 @@ RoboDojo 的本体现在有四种动作：`move_joints`、`move_ee`、`set_gripp
 
 ## 3. 回到原位：`go_home`
 
-- **是什么**：一个新动作，不带参数。手臂的 6 个关节回到开局姿态，夹爪保持当前状态。原位的关节值写死在驱动代码里：RoboDojo 里 ARX X5 的初始关节 6 个都是 0（`third_party/RoboDojo/env/robot_manager/robot_config/x5.py:24`）。
+- **是什么**：一个新动作，不带参数。手臂的 6 个关节回到开局姿态，夹爪保持上一次指令。原位读运行中环境的 `default_joint_pos`：RoboDojo 开局时就把关节目标设成它（ARX X5 的 6 个都是 0，`third_party/RoboDojo/env/robot_manager/robot_config/x5.py`），驱动里不另存一份。
 - **什么时候用**：任务做完、末端已经离开被操作的物体以后，直接调用。
 - **为什么要有**：RoboDojo 的 54 个任务配置里，有 47 个把"两臂回到原位"写进了成功条件（`all_robot_back_to_origin` 或 `is_robot_back_to_origin`，放在 `reward_manager.check` 的列表里，列表里每一项都满足才算成功）。判定标准是：末端位置每个方向和原点差不超过 15 cm，姿态差不超过 20°；原点是回合开始时末端的实测位姿。东西摆好了、手不回去，也不算成功。
 - **前提**：必须先离开物体。回原位的路上同样只避得开桌子。
-- **实现时要确认**：各个布局开局时的实测关节是不是都是 0。
+- **怎么做的**：见 `docs/robot-interface.md` 6.2 的“原位”。
 
 ## 4. 夹爪视角的增量动作
 

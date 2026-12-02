@@ -33,6 +33,10 @@ class RoboDojoClient(RobotClient):
         """Open (1) or close (0) `arm`'s gripper, or anything between."""
         return self._send(arm, "set_gripper", {"gripper": float(opening)})
 
+    def go_home(self, arm: str) -> str:
+        """Move `arm`'s joints back to where the episode started them; the gripper keeps its last command."""
+        return self._send(arm, "go_home", {})
+
     def stay(self, arm: str) -> str:
         """Keep `arm` where it was last commanded for one tick (an action, not RobotClient.hold)."""
         return self._send(arm, "stay", {})
